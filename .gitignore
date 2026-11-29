@@ -1,9 +1,3 @@
-/dist
-/bin
-/coverage.*
+.DS_Store
 .envrc*
-/awsmocks
-/assets/node_modules
-/internal/website/app/bundle.js
-/data
-/*.json
+.mise.local.toml

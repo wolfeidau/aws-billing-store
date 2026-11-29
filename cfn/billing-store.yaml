@@ -1,0 +1,431 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "wolfeidau: AWS billing store with S3 report bucket, Glue catalog with Athena Partition Projection, and Athena Engine v3 workgroup for CUR 2.0"
+
+Parameters:
+  AppName:
+    Type: String
+    Default: aws-billing
+    Description: Application name used for resource naming and tags.
+
+  Stage:
+    Type: String
+    Default: dev
+    Description: Deployment stage (for example, dev or prod).
+
+  Branch:
+    Type: String
+    Default: master
+    Description: Deployment branch name.
+
+  ReportPrefix:
+    Type: String
+    Default: cur
+    Description: S3 prefix for CUR 2.0 exports without leading or trailing slashes.
+
+  ExportName:
+    Type: String
+    Description: Deterministic Data Exports name shared with the us-east-1 data-export stack.
+
+  ProjectionStartMonth:
+    Type: String
+    Default: "2026-01"
+    AllowedPattern: '^\d{4}-\d{2}$'
+    ConstraintDescription: Must be in YYYY-MM format (for example, 2026-01).
+    Description: Lower bound month (YYYY-MM) for Athena Partition Projection on billing_period.
+
+  BytesScannedCutoffPerQuery:
+    Type: Number
+    Default: 1000000000
+    MinValue: 10000000
+    Description: Maximum bytes scanned per Athena query (default 1 GB, minimum 10 MB).
+
+Resources:
+  ReportBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  ReportBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ReportBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowBCMDataExportsBucketPolicyRead
+            Effect: Allow
+            Principal:
+              Service: bcm-data-exports.amazonaws.com
+            Action:
+              - s3:GetBucketPolicy
+            Resource: !GetAtt ReportBucket.Arn
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:bcm-data-exports:us-east-1:${AWS::AccountId}:export/*"
+          - Sid: AllowBCMDataExportsObjectWrite
+            Effect: Allow
+            Principal:
+              Service: bcm-data-exports.amazonaws.com
+            Action:
+              - s3:PutObject
+            Resource: !Sub "${ReportBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:bcm-data-exports:us-east-1:${AWS::AccountId}:export/*"
+          - Sid: AllowSSLRequestsOnly
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - s3:*
+            Resource:
+              - !GetAtt ReportBucket.Arn
+              - !Sub "${ReportBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Sub "awsbilling_${Branch}_${Stage}"
+        Description: AWS Billing CUR 2.0 Glue database
+
+  GlueTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref GlueDatabase
+      TableInput:
+        Name: cost_and_usage_report
+        Description: AWS Cost and Usage Report 2.0 (Parquet) with Athena Partition Projection
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: "true"
+          projection.billing_period.type: date
+          projection.billing_period.format: yyyy-MM
+          projection.billing_period.range: !Sub "${ProjectionStartMonth},NOW"
+          projection.billing_period.interval: "1"
+          projection.billing_period.interval.unit: MONTHS
+          storage.location.template: !Sub "s3://${ReportBucket}/${ReportPrefix}/${ExportName}/data/BILLING_PERIOD=${!billing_period}/"
+        PartitionKeys:
+          - Name: billing_period
+            Type: string
+        StorageDescriptor:
+          Location: !Sub "s3://${ReportBucket}/${ReportPrefix}/${ExportName}/data/"
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          Compressed: false
+          NumberOfBuckets: -1
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+            Parameters:
+              serialization.format: "1"
+          BucketColumns: []
+          SortColumns: []
+          StoredAsSubDirectories: false
+          # Fixed CUR 2.0 base schema (115 columns) matching the default QueryStatement
+          # in cfn/data-export.yaml (INCLUDE_RESOURCES=TRUE, INCLUDE_MANUAL_DISCOUNT_COMPATIBILITY=FALSE,
+          # INCLUDE_SPLIT_COST_ALLOCATION_DATA=FALSE). If IncludeSplitCostAllocationData is set to TRUE
+          # in cfn/data-export.yaml, add the 11 split_line_item_* columns here as well.
+          Columns:
+            # bill (8)
+            - Name: bill_bill_type
+              Type: string
+            - Name: bill_billing_entity
+              Type: string
+            - Name: bill_billing_period_end_date
+              Type: timestamp
+            - Name: bill_billing_period_start_date
+              Type: timestamp
+            - Name: bill_invoice_id
+              Type: string
+            - Name: bill_invoicing_entity
+              Type: string
+            - Name: bill_payer_account_id
+              Type: string
+            - Name: bill_payer_account_name
+              Type: string
+            # cost_category (1)
+            - Name: cost_category
+              Type: map<string,string>
+            # discount (3)
+            - Name: discount
+              Type: map<string,double>
+            - Name: discount_bundled_discount
+              Type: double
+            - Name: discount_total_discount
+              Type: double
+            # identity (2)
+            - Name: identity_line_item_id
+              Type: string
+            - Name: identity_time_interval
+              Type: string
+            # line_item (24)
+            - Name: line_item_availability_zone
+              Type: string
+            - Name: line_item_blended_cost
+              Type: double
+            - Name: line_item_blended_rate
+              Type: string
+            - Name: line_item_currency_code
+              Type: string
+            - Name: line_item_legal_entity
+              Type: string
+            - Name: line_item_line_item_description
+              Type: string
+            - Name: line_item_line_item_type
+              Type: string
+            - Name: line_item_net_unblended_cost
+              Type: double
+            - Name: line_item_net_unblended_rate
+              Type: string
+            - Name: line_item_normalization_factor
+              Type: double
+            - Name: line_item_normalized_usage_amount
+              Type: double
+            - Name: line_item_operation
+              Type: string
+            - Name: line_item_product_code
+              Type: string
+            - Name: line_item_resource_id
+              Type: string
+            - Name: line_item_tax_type
+              Type: string
+            - Name: line_item_unblended_cost
+              Type: double
+            - Name: line_item_unblended_rate
+              Type: string
+            - Name: line_item_usage_account_id
+              Type: string
+            - Name: line_item_usage_account_name
+              Type: string
+            - Name: line_item_usage_amount
+              Type: double
+            - Name: line_item_usage_end_date
+              Type: timestamp
+            - Name: line_item_usage_start_date
+              Type: timestamp
+            - Name: line_item_usage_type
+              Type: string
+            - Name: line_item_user_identifier
+              Type: string
+            # pricing (10)
+            - Name: pricing_currency
+              Type: string
+            - Name: pricing_lease_contract_length
+              Type: string
+            - Name: pricing_offering_class
+              Type: string
+            - Name: pricing_public_on_demand_cost
+              Type: double
+            - Name: pricing_public_on_demand_rate
+              Type: string
+            - Name: pricing_purchase_option
+              Type: string
+            - Name: pricing_rate_code
+              Type: string
+            - Name: pricing_rate_id
+              Type: string
+            - Name: pricing_term
+              Type: string
+            - Name: pricing_unit
+              Type: string
+            # product (22)
+            - Name: product
+              Type: map<string,string>
+            - Name: product_comment
+              Type: string
+            - Name: product_fee_code
+              Type: string
+            - Name: product_fee_description
+              Type: string
+            - Name: product_from_location
+              Type: string
+            - Name: product_from_location_type
+              Type: string
+            - Name: product_from_region_code
+              Type: string
+            - Name: product_instance_family
+              Type: string
+            - Name: product_instance_type
+              Type: string
+            - Name: product_instancesku
+              Type: string
+            - Name: product_location
+              Type: string
+            - Name: product_location_type
+              Type: string
+            - Name: product_operation
+              Type: string
+            - Name: product_pricing_unit
+              Type: string
+            - Name: product_product_family
+              Type: string
+            - Name: product_region_code
+              Type: string
+            - Name: product_servicecode
+              Type: string
+            - Name: product_sku
+              Type: string
+            - Name: product_to_location
+              Type: string
+            - Name: product_to_location_type
+              Type: string
+            - Name: product_to_region_code
+              Type: string
+            - Name: product_usagetype
+              Type: string
+            # reservation (27)
+            - Name: reservation_amortized_upfront_cost_for_usage
+              Type: double
+            - Name: reservation_amortized_upfront_fee_for_billing_period
+              Type: double
+            - Name: reservation_availability_zone
+              Type: string
+            - Name: reservation_effective_cost
+              Type: double
+            - Name: reservation_end_time
+              Type: string
+            - Name: reservation_modification_status
+              Type: string
+            - Name: reservation_net_amortized_upfront_cost_for_usage
+              Type: double
+            - Name: reservation_net_amortized_upfront_fee_for_billing_period
+              Type: double
+            - Name: reservation_net_effective_cost
+              Type: double
+            - Name: reservation_net_recurring_fee_for_usage
+              Type: double
+            - Name: reservation_net_unused_amortized_upfront_fee_for_billing_period
+              Type: double
+            - Name: reservation_net_unused_recurring_fee
+              Type: double
+            - Name: reservation_net_upfront_value
+              Type: double
+            - Name: reservation_normalized_units_per_reservation
+              Type: string
+            - Name: reservation_number_of_reservations
+              Type: string
+            - Name: reservation_recurring_fee_for_usage
+              Type: double
+            - Name: reservation_reservation_a_r_n
+              Type: string
+            - Name: reservation_start_time
+              Type: string
+            - Name: reservation_subscription_id
+              Type: string
+            - Name: reservation_total_reserved_normalized_units
+              Type: string
+            - Name: reservation_total_reserved_units
+              Type: string
+            - Name: reservation_units_per_reservation
+              Type: string
+            - Name: reservation_unused_amortized_upfront_fee_for_billing_period
+              Type: double
+            - Name: reservation_unused_normalized_unit_quantity
+              Type: double
+            - Name: reservation_unused_quantity
+              Type: double
+            - Name: reservation_unused_recurring_fee
+              Type: double
+            - Name: reservation_upfront_value
+              Type: double
+            # resource_tags (1)
+            - Name: resource_tags
+              Type: map<string,string>
+            # savings_plan (17)
+            - Name: savings_plan_amortized_upfront_commitment_for_billing_period
+              Type: double
+            - Name: savings_plan_end_time
+              Type: string
+            - Name: savings_plan_instance_type_family
+              Type: string
+            - Name: savings_plan_net_amortized_upfront_commitment_for_billing_period
+              Type: double
+            - Name: savings_plan_net_recurring_commitment_for_billing_period
+              Type: double
+            - Name: savings_plan_net_savings_plan_effective_cost
+              Type: double
+            - Name: savings_plan_offering_type
+              Type: string
+            - Name: savings_plan_payment_option
+              Type: string
+            - Name: savings_plan_purchase_term
+              Type: string
+            - Name: savings_plan_recurring_commitment_for_billing_period
+              Type: double
+            - Name: savings_plan_region
+              Type: string
+            - Name: savings_plan_savings_plan_a_r_n
+              Type: string
+            - Name: savings_plan_savings_plan_effective_cost
+              Type: double
+            - Name: savings_plan_savings_plan_rate
+              Type: double
+            - Name: savings_plan_start_time
+              Type: string
+            - Name: savings_plan_total_commitment_to_date
+              Type: double
+            - Name: savings_plan_used_commitment
+              Type: double
+
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub "${AppName}-${Branch}-${Stage}-workgroup"
+      Description: Athena Engine v3 workgroup with Managed Query Results for CUR 2.0
+      State: ENABLED
+      Tags:
+        - Key: environment
+          Value: !Ref Stage
+        - Key: branch
+          Value: !Ref Branch
+        - Key: service
+          Value: !Ref AppName
+        - Key: resource-type
+          Value: athena-workgroup
+      WorkGroupConfiguration:
+        BytesScannedCutoffPerQuery: !Ref BytesScannedCutoffPerQuery
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+        EngineVersion:
+          SelectedEngineVersion: "Athena engine version 3"
+        ManagedQueryResultsConfiguration:
+          Enabled: true
+
+Outputs:
+  ReportBucketName:
+    Description: S3 bucket receiving CUR 2.0 Parquet exports.
+    Value: !Ref ReportBucket
+
+  GlueDatabaseName:
+    Description: AWS Glue database containing the CUR 2.0 table.
+    Value: !Ref GlueDatabase
+
+  GlueTableName:
+    Description: AWS Glue table name configured with Athena Partition Projection.
+    Value: !Ref GlueTable
+
+  AthenaWorkGroupName:
+    Description: Athena Engine v3 workgroup name with Managed Query Results.
+    Value: !Ref AthenaWorkGroup
