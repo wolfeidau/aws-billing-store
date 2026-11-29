@@ -1,0 +1,99 @@
+[settings]
+lockfile = true
+
+[env]
+APPNAME = "aws-billing"
+
+[tools]
+aws-cli = "2.42.5"
+uv = "0.13.10"
+"pypi:cfn-lint" = "1.61.0"
+
+[tasks.lint]
+description = "Lint CloudFormation templates with cfn-lint"
+run = "cfn-lint cfn/*.yaml"
+
+[tasks.validate]
+description = "Validate CloudFormation templates via AWS CloudFormation API"
+run = [
+  "aws cloudformation validate-template --template-body file://cfn/billing-store.yaml --no-cli-pager",
+  "aws cloudformation validate-template --template-body file://cfn/data-export.yaml --no-cli-pager",
+]
+
+[tasks.deploy-store]
+description = "Deploy the regional billing store stack (S3, Glue, Athena)"
+run = '''
+set -eu
+REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}"
+: "${REGION:?AWS region must be configured via AWS_REGION, AWS_DEFAULT_REGION, or your AWS CLI profile}"
+
+STAGE="${STAGE:-dev}"
+BRANCH="${BRANCH:-master}"
+REPORT_PREFIX="${REPORT_PREFIX:-cur}"
+STACK_NAME="${APPNAME}-${STAGE}-${BRANCH}-billing-store"
+EXPORT_NAME="${APPNAME}-${STAGE}-${BRANCH}-cur2-${REGION}"
+
+aws cloudformation deploy \
+  --region "${REGION}" \
+  --no-fail-on-empty-changeset \
+  --template-file cfn/billing-store.yaml \
+  --stack-name "${STACK_NAME}" \
+  --tags \
+    "environment=${STAGE}" \
+    "branch=${BRANCH}" \
+    "service=${APPNAME}" \
+  --parameter-overrides \
+    "AppName=${APPNAME}" \
+    "Stage=${STAGE}" \
+    "Branch=${BRANCH}" \
+    "ReportPrefix=${REPORT_PREFIX}" \
+    "ExportName=${EXPORT_NAME}"
+'''
+
+[tasks.deploy-export]
+description = "Deploy the us-east-1 AWS Data Exports CUR 2.0 stack"
+run = '''
+set -eu
+REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}"
+: "${REGION:?AWS region must be configured via AWS_REGION, AWS_DEFAULT_REGION, or your AWS CLI profile}"
+
+STAGE="${STAGE:-dev}"
+BRANCH="${BRANCH:-master}"
+REPORT_PREFIX="${REPORT_PREFIX:-cur}"
+STORE_STACK_NAME="${APPNAME}-${STAGE}-${BRANCH}-billing-store"
+EXPORT_STACK_NAME="${APPNAME}-${STAGE}-${BRANCH}-data-export-${REGION}"
+EXPORT_NAME="${APPNAME}-${STAGE}-${BRANCH}-cur2-${REGION}"
+
+REPORT_BUCKET_NAME="$(aws cloudformation describe-stacks \
+  --region "${REGION}" \
+  --stack-name "${STORE_STACK_NAME}" \
+  --query "Stacks[0].Outputs[?OutputKey=='ReportBucketName'].OutputValue" \
+  --output text)"
+
+if [ -z "${REPORT_BUCKET_NAME}" ] || [ "${REPORT_BUCKET_NAME}" = "None" ]; then
+  echo "Error: could not read ReportBucketName output from stack ${STORE_STACK_NAME} in ${REGION}" >&2
+  exit 1
+fi
+
+aws cloudformation deploy \
+  --region us-east-1 \
+  --no-fail-on-empty-changeset \
+  --template-file cfn/data-export.yaml \
+  --stack-name "${EXPORT_STACK_NAME}" \
+  --tags \
+    "environment=${STAGE}" \
+    "branch=${BRANCH}" \
+    "service=${APPNAME}" \
+  --parameter-overrides \
+    "ExportName=${EXPORT_NAME}" \
+    "ReportBucketName=${REPORT_BUCKET_NAME}" \
+    "ReportBucketRegion=${REGION}" \
+    "ReportPrefix=${REPORT_PREFIX}"
+'''
+
+[tasks.deploy]
+description = "Deploy the regional billing store stack followed by the us-east-1 data export stack"
+run = [
+  { task = "deploy-store" },
+  { task = "deploy-export" },
+]
